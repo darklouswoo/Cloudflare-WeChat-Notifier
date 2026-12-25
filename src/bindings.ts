@@ -5,6 +5,7 @@ export interface CloudflareBindings {
   NOTIFICATION_QUEUE: Queue<QueueDeliveryMessage>;
   ADMIN_TOKEN: string;
   WEBHOOK_SHARED_TOKEN: string;
+  WEBHOOK_ALLOW_URL_TOKEN?: string;
   BOT_STATE_ENC_KEY: string;
   ILINK_BASE_URL?: string;
   ILINK_CHANNEL_VERSION?: string;

@@ -209,6 +209,7 @@ export interface HealthService {
 export interface RuntimeConfig {
   adminToken: string;
   webhookSharedToken: string;
+  webhookAllowUrlToken?: boolean;
   keepalive: KeepaliveConfig;
 }
 

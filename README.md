@@ -45,7 +45,7 @@ flowchart LR
 
 | 能力 | 说明 |
 |---|---|
-| Webhook 入站 | 通过 `POST /webhook/:source` 接收业务系统通知，校验后快速入队，立即返回 `202` |
+| Webhook 入站 | 通过 `POST /webhook/:source` 接收通知，支持 Header / URL Token 鉴权、多字段与纯文本/表单兼容，以及主流机器人协议适配路由（`/webhook/compat/*`） |
 | iLink 协议封装 | 内置 `POST get_bot_qrcode`、`get_qrcode_status`（含 IDC 重定向、`verify_code` 配对码、动态 `baseurl`）、`getupdates`、`sendmessage`、`sendtyping`、`notifystart`/`notifystop` |
 | Bot 扫码登录 | 提供二维码会话创建、扫码状态轮询、手机 PIN 配对码校验与登录结果持久化 |
 | Bot 激活 | 首次登录后可主动执行激活，拿到 `context_token` 与 `get_updates_buf` |
@@ -233,7 +233,8 @@ npm run deploy:all
 | 配置项 | 类型 | 必填 | 用途 |
 |---|---|---|---|
 | `ADMIN_TOKEN` | Secret | 是 | 保护 `/admin/*` 和 `/api/*` 接口 |
-| `WEBHOOK_SHARED_TOKEN` | Secret | 是 | 校验 `/webhook/:source` 请求头中的 `X-Webhook-Token` |
+| `WEBHOOK_SHARED_TOKEN` | Secret | 是 | 校验 `/webhook/*` 的鉴权令牌（支持 `X-Webhook-Token`、`Authorization: Bearer`、URL Query/Path Token 及 Bark `device_key`） |
+| `WEBHOOK_ALLOW_URL_TOKEN` | Variable | 否 | 是否允许在 Webhook URL 查询参数（`?token=`/`?key=`/`?access_token=`）或路径（`/:token`）中传递令牌，默认 `true`；设为 `false` 时仅允许请求头鉴权 |
 | `BOT_STATE_ENC_KEY` | Secret | 是 | 加密 D1 中保存的敏感 bot 信息 |
 | `ILINK_BASE_URL` | Variable | 否 | iLink API 默认地址，默认 `https://ilinkai.weixin.qq.com`（登录确认后优先使用服务端返回的动态 `baseurl`） |
 | `ILINK_CHANNEL_VERSION` | Variable | 否 | 上报给 iLink 的接口版本号，默认 `2.4.10`（自动编码 `iLink-App-ClientVersion`） |
@@ -306,7 +307,8 @@ http://127.0.0.1:8787/admin/deliveries/page?token=ADMIN_TOKEN&status=failed&limi
 | `POST` | `/admin/deliveries/replay-ret2` | `Authorization: Bearer ADMIN_TOKEN` 或 `?token=` | 按条件批量重发 `iLink ret=-2` 失败记录 |
 | `POST` | `/admin/deliveries/compensate-queued` | `Authorization: Bearer ADMIN_TOKEN` 或 `?token=` | 手动补偿长时间滞留在 `queued` 状态的投递 |
 | `POST` | `/api/send` | `Authorization: Bearer ADMIN_TOKEN` | 管理员手动发送测试消息 |
-| `POST` | `/webhook/:source` | `X-Webhook-Token` | 外部系统推送通知入口 |
+| `POST` | `/webhook/:source` / `/webhook/:source/:token` | `X-Webhook-Token`、`Authorization: Bearer` 或 URL `?token=`/`?key=`/`?access_token=`/`/:token` | 通用 Webhook 推送入口（返回 `202`），兼容 `text`/`message`/`content`/`body`/`desp`、`title` 拼接、表单与 `text/plain` |
+| `POST` | `/webhook/compat/:provider` / `/webhook/compat/:provider/:token` | 同上（`bark` 额外支持 JSON 内 `device_key`） | 协议兼容适配入口（返回对应协议期望的 HTTP `200` 成功体），`provider` 支持 `wecom`、`dingtalk`、`feishu`、`bark`（含 `/bark/push`）、`slack`、`discord`；可用 `?source=` 自定义日志来源 |
 
 ---
 
@@ -318,19 +320,44 @@ http://127.0.0.1:8787/admin/deliveries/page?token=ADMIN_TOKEN&status=failed&limi
 curl -X POST "http://127.0.0.1:8787/api/send" -H "Content-Type: application/json" -H "Authorization: Bearer ADMIN_TOKEN" -d "{\"text\":\"Cloudflare deploy succeeded\",\"dedupeKey\":\"deploy-20260326-1\"}"
 ```
 
-### 2. 调用业务 Webhook
+### 2. 调用业务 Webhook（标准 Header / 通用 URL Token）
+
+标准 JSON + 请求头鉴权（推荐给 CI / 自写脚本使用）：
 
 ```bash
 curl -X POST "http://127.0.0.1:8787/webhook/github" -H "Content-Type: application/json" -H "X-Webhook-Token: WEBHOOK_SHARED_TOKEN" -d "{\"text\":\"Release v1.0.0 published\",\"traceId\":\"github-release-001\",\"meta\":{\"repo\":\"demo/app\"}}"
 ```
 
-### 3. 查询最近日志
+仅支持填写 URL 的第三方系统（例如 `Ydisks-Xianyu-Helper` 自定义 Webhook 发送 `{"message": "..."}`）：
+
+```bash
+# URL 查询参数或路径均可传 Token，自动兼容 message / content / body / desp / title 等常见字段
+curl -X POST "http://127.0.0.1:8787/webhook/xianyu?token=WEBHOOK_SHARED_TOKEN" -H "Content-Type: application/json" -d "{\"message\":\"【付款发货】成功\",\"timestamp\":\"2026-07-05 12:00:00\",\"source\":\"xianyu-auto-reply\"}"
+# 或路径传 Token：POST http://127.0.0.1:8787/webhook/xianyu/WEBHOOK_SHARED_TOKEN
+```
+
+### 3. 主流机器人协议兼容适配（`/webhook/compat/*`）
+
+如果第三方软件内置了企业微信、钉钉、飞书、Bark、Slack 或 Discord 通知渠道（且会校验对应平台的 `errcode: 0` / `code: 200` / `ok: true` 响应体），可直接填入对应兼容地址（可选附加 `?source=你的来源名` 便于在日志中心筛选）：
+
+| 伪装协议 | 填写示例 | 说明 |
+|---|---|---|
+| 企业微信机器人 | `https://<worker>/webhook/compat/wecom?key=WEBHOOK_SHARED_TOKEN&source=xianyu` | 支持 `text` / `markdown` / `markdown_v2` / `news`，返回 `{"errcode":0,"errmsg":"ok"}` |
+| 钉钉机器人 | `https://<worker>/webhook/compat/dingtalk?access_token=WEBHOOK_SHARED_TOKEN&source=xianyu` | 支持 `text` / `markdown` / `link` / `actionCard`，返回 `{"errcode":0,"errmsg":"ok"}` |
+| 飞书机器人 | `https://<worker>/webhook/compat/feishu/WEBHOOK_SHARED_TOKEN?source=xianyu` | 支持 `text` / `post` / `interactive`，返回 `{"code":0,"StatusCode":0,"msg":"success"}` |
+| Bark | 服务器填 `https://<worker>/webhook/compat/bark`，Device Key 填 `WEBHOOK_SHARED_TOKEN` | 兼容 `POST /push` 与 `device_key` 鉴权，返回 `{"code":200,"message":"success"}` |
+| Slack | `https://<worker>/webhook/compat/slack/WEBHOOK_SHARED_TOKEN` | 支持 `text` / `attachments` / `blocks`，返回 `{"ok":true,"code":200}` |
+| Discord | `https://<worker>/webhook/compat/discord?token=WEBHOOK_SHARED_TOKEN` | 支持 `content` / `embeds`，返回 `{"ok":true,"code":200}` |
+
+> 如需严格禁止在 URL 中传递 Token，可将环境变量 `WEBHOOK_ALLOW_URL_TOKEN` 设为 `false`（仅放行 `X-Webhook-Token`、`Authorization: Bearer` 及 Bark 请求体 `device_key`）。
+
+### 4. 查询最近日志
 
 ```bash
 curl "http://127.0.0.1:8787/admin/deliveries?token=ADMIN_TOKEN&limit=20&status=delivered"
 ```
 
-### 4. 标准消息体
+### 5. 标准消息体
 
 ```json
 {

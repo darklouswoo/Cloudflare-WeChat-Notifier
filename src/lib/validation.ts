@@ -8,7 +8,7 @@ export const MAX_META_JSON_BYTES = 16 * 1024;
 
 const textEncoder = new TextEncoder();
 
-export const parseJsonBody = async (request: Request): Promise<unknown> => {
+export const readBoundedBodyText = async (request: Request): Promise<string> => {
   const contentLengthHeader = request.headers.get("Content-Length");
   if (contentLengthHeader) {
     const contentLength = Number.parseInt(contentLengthHeader, 10);
@@ -21,13 +21,27 @@ export const parseJsonBody = async (request: Request): Promise<unknown> => {
   try {
     rawText = await request.text();
   } catch (error) {
-    throw new AppError(400, "invalid_json", "请求体必须是合法 JSON。", {
+    throw new AppError(400, "invalid_body", "读取请求体失败。", {
       cause: error instanceof Error ? error.message : String(error)
     });
   }
 
   if (textEncoder.encode(rawText).byteLength > MAX_JSON_BODY_BYTES) {
     throw new AppError(413, "payload_too_large", "请求体过大，最大支持 64KB。");
+  }
+
+  return rawText;
+};
+
+export const parseJsonBody = async (request: Request): Promise<unknown> => {
+  let rawText: string;
+  try {
+    rawText = await readBoundedBodyText(request);
+  } catch (error) {
+    if (error instanceof AppError && error.code === "invalid_body") {
+      throw new AppError(400, "invalid_json", "请求体必须是合法 JSON。", error.details);
+    }
+    throw error;
   }
 
   try {

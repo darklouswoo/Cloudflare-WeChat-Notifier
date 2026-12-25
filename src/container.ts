@@ -63,11 +63,13 @@ export const createAppContext = (env: CloudflareBindings): AppContext => {
     routeTag: env.ILINK_ROUTE_TAG
   });
   const defaultVerifyPin = parseBoolean(env.ILINK_VERIFY_PIN, false, "ILINK_VERIFY_PIN");
+  const webhookAllowUrlToken = parseBoolean(env.WEBHOOK_ALLOW_URL_TOKEN, true, "WEBHOOK_ALLOW_URL_TOKEN");
 
   return {
     config: {
       adminToken,
       webhookSharedToken,
+      webhookAllowUrlToken,
       keepalive: {
         enabled: parseBoolean(env.KEEPALIVE_ENABLED, true, "KEEPALIVE_ENABLED"),
         source: "keepalive",

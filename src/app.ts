@@ -11,6 +11,19 @@ import { ADMIN_HTML_HEADERS } from "./lib/html";
 import { getQrcodeRenderContent } from "./lib/ilink-qrcode";
 import { renderQrcodeLoginPage } from "./lib/qrcode-page";
 import { parseJsonBody, validateIncomingMessage, validateSource, validateVerifyCode } from "./lib/validation";
+import {
+  COMPAT_WEBHOOK_PROVIDERS,
+  buildCompatSuccessBody,
+  extractBarkBodyToken,
+  isCompatWebhookProvider,
+  parseCompatWebhookPayload,
+  parseCompatWebhookRequest,
+  parseGenericWebhookRequest,
+  parseStructuredRequestObject,
+  resolveWebhookToken,
+  sanitizeLogPathname,
+  type CompatWebhookProvider
+} from "./lib/webhook-adapter";
 
 const extractBearerToken = (authorizationHeader: string | null): string | null => {
   if (!authorizationHeader || !authorizationHeader.startsWith("Bearer ")) {
@@ -33,6 +46,36 @@ const extractAdminToken = (request: Request): string | null => {
   const url = new URL(request.url);
   const queryToken = url.searchParams.get("token")?.trim();
   return queryToken || null;
+};
+
+const assertWebhookAuthorized = async (
+  request: Request,
+  context: AppContext,
+  options: { pathToken?: string; bodyToken?: string } = {}
+): Promise<void> => {
+  const allowUrlToken = context.config.webhookAllowUrlToken !== false;
+  const resolution = resolveWebhookToken(request, {
+    allowUrlToken,
+    pathToken: options.pathToken,
+    bodyToken: options.bodyToken
+  });
+
+  if (resolution.blockedUrlToken) {
+    throw new AppError(
+      401,
+      "unauthorized",
+      "当前配置已禁用 URL Token 鉴权，请通过 X-Webhook-Token 或 Authorization: Bearer 请求头传入。"
+    );
+  }
+
+  if (!(await timingSafeEqualText(resolution.token, context.config.webhookSharedToken))) {
+    throw new AppError(401, "unauthorized", "缺少有效的 X-Webhook-Token 或 Webhook Token。");
+  }
+};
+
+const resolveCompatSource = (request: Request, provider: CompatWebhookProvider): string => {
+  const rawSource = new URL(request.url).searchParams.get("source")?.trim();
+  return rawSource ? validateSource(rawSource) : provider;
 };
 
 const parseDeliveryListQuery = (request: Request): DeliveryListQuery => {
@@ -174,7 +217,7 @@ const registerAppRoutes = <E extends { Bindings?: CloudflareBindings; Variables?
   resolveContext: (c: Context<E>) => AppContext
 ): void => {
   app.onError((error, c) => {
-    const pathname = new URL(c.req.url).pathname;
+    const pathname = sanitizeLogPathname(new URL(c.req.url).pathname);
 
     if (isAppError(error)) {
       if (error.status >= 500) {
@@ -294,15 +337,85 @@ const registerAppRoutes = <E extends { Bindings?: CloudflareBindings; Variables?
     await next();
   });
 
-  app.use("/webhook/*", async (c, next) => {
-    const context = resolveContext(c);
-    const token = c.req.header("X-Webhook-Token") ?? "";
-    if (!(await timingSafeEqualText(token, context.config.webhookSharedToken))) {
-      throw new AppError(401, "unauthorized", "缺少有效的 X-Webhook-Token。");
+  const handleGenericWebhook = async (
+    c: Context<E>,
+    context: AppContext,
+    rawSource: string,
+    pathToken?: string
+  ): Promise<Response> => {
+    await assertWebhookAuthorized(c.req.raw, context, { pathToken });
+    const source = validateSource(rawSource);
+    const input = await parseGenericWebhookRequest(c.req.raw);
+    const data = await context.services.delivery.enqueueDelivery(source, input);
+    return c.json(
+      {
+        code: 202,
+        data
+      },
+      202
+    );
+  };
+
+  const handleBarkCompatWebhook = async (
+    c: Context<E>,
+    context: AppContext,
+    pathToken?: string
+  ): Promise<Response> => {
+    const allowUrlToken = context.config.webhookAllowUrlToken !== false;
+    const preAuth = resolveWebhookToken(c.req.raw, { allowUrlToken, pathToken });
+
+    if (preAuth.blockedUrlToken) {
+      throw new AppError(
+        401,
+        "unauthorized",
+        "当前配置已禁用 URL Token 鉴权，请通过 X-Webhook-Token 或 Authorization: Bearer 请求头传入。"
+      );
     }
 
-    await next();
-  });
+    let payload;
+    if (preAuth.token !== null) {
+      if (!(await timingSafeEqualText(preAuth.token, context.config.webhookSharedToken))) {
+        throw new AppError(401, "unauthorized", "缺少有效的 X-Webhook-Token 或 Webhook Token。");
+      }
+      ({ payload } = await parseCompatWebhookRequest("bark", c.req.raw));
+    } else {
+      const bodyObject = await parseStructuredRequestObject(c.req.raw);
+      const bodyToken = extractBarkBodyToken(bodyObject);
+      await assertWebhookAuthorized(c.req.raw, context, { pathToken, bodyToken });
+      ({ payload } = parseCompatWebhookPayload("bark", bodyObject));
+    }
+
+    const source = resolveCompatSource(c.req.raw, "bark");
+    const data = await context.services.delivery.enqueueDelivery(source, payload);
+    return c.json(buildCompatSuccessBody("bark", data), 200);
+  };
+
+  const handleCompatWebhook = async (
+    c: Context<E>,
+    context: AppContext,
+    rawProvider: string,
+    pathToken?: string
+  ): Promise<Response> => {
+    const provider = rawProvider.trim().toLowerCase();
+    if (!isCompatWebhookProvider(provider)) {
+      await assertWebhookAuthorized(c.req.raw, context, { pathToken });
+      throw new AppError(
+        404,
+        "unsupported_webhook_provider",
+        `不支持的兼容协议: ${rawProvider}。支持: ${COMPAT_WEBHOOK_PROVIDERS.join(", ")}。`
+      );
+    }
+
+    if (provider === "bark") {
+      return handleBarkCompatWebhook(c, context, pathToken);
+    }
+
+    await assertWebhookAuthorized(c.req.raw, context, { pathToken });
+    const source = resolveCompatSource(c.req.raw, provider);
+    const { payload } = await parseCompatWebhookRequest(provider, c.req.raw);
+    const data = await context.services.delivery.enqueueDelivery(source, payload);
+    return c.json(buildCompatSuccessBody(provider, data), 200);
+  };
 
   app.get("/healthz", async (c) => {
     const context = resolveContext(c);
@@ -542,19 +655,27 @@ const registerAppRoutes = <E extends { Bindings?: CloudflareBindings; Variables?
     );
   });
 
-  app.post("/webhook/:source", async (c) => {
-    const context = resolveContext(c);
-    const source = validateSource(c.req.param("source"));
-    const input = validateIncomingMessage(await parseJsonBody(c.req.raw));
-    const data = await context.services.delivery.enqueueDelivery(source, input);
-    return c.json(
-      {
-        code: 202,
-        data
-      },
-      202
-    );
-  });
+  app.post("/webhook/compat/bark/push", async (c) => handleBarkCompatWebhook(c, resolveContext(c)));
+
+  app.post("/webhook/compat/bark/:token/push", async (c) =>
+    handleBarkCompatWebhook(c, resolveContext(c), c.req.param("token"))
+  );
+
+  app.post("/webhook/compat/:provider", async (c) =>
+    handleCompatWebhook(c, resolveContext(c), c.req.param("provider"))
+  );
+
+  app.post("/webhook/compat/:provider/:token", async (c) =>
+    handleCompatWebhook(c, resolveContext(c), c.req.param("provider"), c.req.param("token"))
+  );
+
+  app.post("/webhook/:source", async (c) =>
+    handleGenericWebhook(c, resolveContext(c), c.req.param("source"))
+  );
+
+  app.post("/webhook/:source/:token", async (c) =>
+    handleGenericWebhook(c, resolveContext(c), c.req.param("source"), c.req.param("token"))
+  );
 };
 
 export const createApp = (context: AppContext): Hono => {
